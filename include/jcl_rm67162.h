@@ -9,7 +9,7 @@
 #define JCL_RM67162_H 240
 
 typedef struct {
-    int cs, clk, d0, d1, d2, d3, rst;   /* GPIOs */
+    int cs, clk, d0, d1, d2, d3, rst; /* GPIOs */
 } jcl_rm67162_cfg_t;
 
 bool jcl_rm67162_init(const jcl_rm67162_cfg_t *cfg);
@@ -19,4 +19,4 @@ void jcl_rm67162_brightness(int pct);
 void jcl_rm67162_flip(bool flip);
 
 /* Row under a point (panel coordinates), -2 for the header, -1 for nothing. */
-int jcl_rm67162_hit(const jcl_view_t *v, int x, int y);
+int  jcl_rm67162_hit(const jcl_view_t *v, int x, int y);
