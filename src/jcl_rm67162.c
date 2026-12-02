@@ -158,9 +158,12 @@ static void fill(int x, int y, int w, int h, uint16_t c) {
         x = 0;
     }
     if (x + w > JCL_RM67162_W) w = JCL_RM67162_W - x;
+    uint32_t c2 = (uint32_t)c << 16 | c;
     for (int py = y0; py < y1; py++) {
-        uint16_t *row = &s_buf[(py - s_sy) * JCL_RM67162_W + x];
-        for (int i = 0; i < w; i++) row[i] = c;
+        uint16_t *p = &s_buf[(py - s_sy) * JCL_RM67162_W + x], *e = p + w;
+        if (((uintptr_t)p & 2) && p < e) *p++ = c;
+        for (; p + 2 <= e; p += 2) *(uint32_t __attribute__((may_alias)) *)p = c2; /* two pixels */
+        if (p < e) *p = c;
     }
 }
 
@@ -170,18 +173,24 @@ static int text(int x, int y, const jcl_font_t *f, const char *s, uint16_t c, in
         int n = (int)strlen(s) * f->w;
         return n < maxw ? n : maxw / f->w * f->w;
     }
+    /* only the glyph rows inside this strip */
+    int gy0 = s_sy > y ? s_sy - y : 0, gy1 = s_sy + STRIP - y < f->h ? s_sy + STRIP - y : f->h;
     int drawn = 0;
     for (; *s && drawn + f->w <= maxw; s++, x += f->w, drawn += f->w) {
         unsigned ch = (unsigned char)*s;
         if (ch < 32 || ch > 126) ch = '?';
-        const uint8_t *g = f->bits + (ch - 32) * f->h * f->bpr;
-        for (int gy = 0; gy < f->h; gy++) {
-            int py = y + gy;
-            if (py < s_sy || py >= s_sy + STRIP) continue;
-            const uint8_t *bits = g + gy * f->bpr;
-            uint16_t      *row  = &s_buf[(py - s_sy) * JCL_RM67162_W];
-            for (int gx = 0; gx < f->w; gx++) {
-                if ((bits[gx >> 3] >> (7 - (gx & 7))) & 1) {
+        const uint8_t *g = f->bits + (ch - 32) * f->w * f->h / 8;
+        for (int gy = gy0; gy < gy1; gy++) {
+            uint16_t *row = &s_buf[(y + gy - s_sy) * JCL_RM67162_W];
+            /* k: bit in the glyph; a blank byte skips to the next one */
+            for (int gx = 0, k = gy * f->w; gx < f->w; gx++, k++) {
+                uint8_t b = g[k >> 3];
+                if (!b) {
+                    gx += 7 - (k & 7);
+                    k |= 7;
+                    continue;
+                }
+                if ((b >> (7 - (k & 7))) & 1) {
                     int px = x + gx;
                     if (px >= 0 && px < JCL_RM67162_W) row[px] = c;
                 }
