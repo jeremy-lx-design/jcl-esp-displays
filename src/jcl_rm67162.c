@@ -13,38 +13,20 @@
 #include "esp_lcd_io_spi.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_log.h"
-#include "jcl_fonts.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "jcl_no_heap.h"
+#include "jcl_paint.h"
 
 static const char *TAG = "rm67162";
 
-#define STRIP        16
+#define STRIP        JCL_PAINT_STRIP
 #define OP_CMD       0x02u
 #define OP_COLOR     0x32u
 
-/* RGB565, byte-swapped for the panel (it takes the high byte first). */
-#define RGB(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))
-#define SW(c)        ((uint16_t)((((c) >> 8) & 0xff) | (((c) & 0xff) << 8)))
-
-static const uint16_t C_BG     = SW(RGB(0, 0, 0)); /* true black: no burn-in, no power */
-static const uint16_t C_HEADER = SW(RGB(18, 26, 40));
-static const uint16_t C_TEXT   = SW(RGB(225, 230, 235));
-static const uint16_t C_DIM    = SW(RGB(115, 125, 140));
-static const uint16_t C_ACCENT = SW(RGB(70, 150, 255));
-static const uint16_t C_SEL    = SW(RGB(28, 64, 130));
-static const uint16_t C_OK     = SW(RGB(90, 210, 130));
-static const uint16_t C_WARN   = SW(RGB(245, 185, 70));
-static const uint16_t C_BAD    = SW(RGB(240, 85, 85));
-static const uint16_t C_TOAST  = SW(RGB(30, 90, 190));
-
-#define HDR_H   44
-#define ROW_Y0  50
-#define ROW_H   34
-#define VISIBLE 5
-#define FOOT_Y  220
+_Static_assert(JCL_RM67162_H == JCL_PAINT_H, "painter layout is for 240-line panels");
 
 static jcl_rm67162_cfg_t         s_pins;
 static esp_lcd_panel_io_handle_t s_io;
@@ -52,8 +34,7 @@ static uint16_t                  s_buf[JCL_RM67162_W * STRIP] __attribute__((ali
 static SemaphoreHandle_t         s_done;
 static StaticSemaphore_t         s_done_buf;
 static bool                      s_ok, s_flip;
-static int                       s_first; /* first visible row */
-static int                       s_sy;    /* strip being painted */
+static jcl_paint_t               s_paint = {.buf = s_buf, .w = JCL_RM67162_W};
 
 static bool                      on_done(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_data_t *e, void *ctx) {
     BaseType_t hp = pdFALSE;
@@ -149,144 +130,15 @@ void jcl_rm67162_flip(bool flip) {
     if (s_ok) madctl();
 }
 
-/* ---- painting (clipped to the current strip) ---------------------- */
-
-static void fill(int x, int y, int w, int h, uint16_t c) {
-    int y0 = y > s_sy ? y : s_sy, y1 = y + h < s_sy + STRIP ? y + h : s_sy + STRIP;
-    if (x < 0) {
-        w += x;
-        x = 0;
-    }
-    if (x + w > JCL_RM67162_W) w = JCL_RM67162_W - x;
-    uint32_t c2 = (uint32_t)c << 16 | c;
-    for (int py = y0; py < y1; py++) {
-        uint16_t *p = &s_buf[(py - s_sy) * JCL_RM67162_W + x], *e = p + w;
-        if (((uintptr_t)p & 2) && p < e) *p++ = c;
-        for (; p + 2 <= e; p += 2) *(uint32_t __attribute__((may_alias)) *)p = c2; /* two pixels */
-        if (p < e) *p = c;
-    }
-}
-
-/* Draws at most maxw pixels of text; returns the width drawn. */
-static int text(int x, int y, const jcl_font_t *f, const char *s, uint16_t c, int maxw) {
-    if (y >= s_sy + STRIP || y + f->h <= s_sy) {
-        int n = (int)strlen(s) * f->w;
-        return n < maxw ? n : maxw / f->w * f->w;
-    }
-    /* only the glyph rows inside this strip */
-    int gy0 = s_sy > y ? s_sy - y : 0, gy1 = s_sy + STRIP - y < f->h ? s_sy + STRIP - y : f->h;
-    int drawn = 0;
-    for (; *s && drawn + f->w <= maxw; s++, x += f->w, drawn += f->w) {
-        unsigned ch = (unsigned char)*s;
-        if (ch < 32 || ch > 126) ch = '?';
-        const uint8_t *g = f->bits + (ch - 32) * f->w * f->h / 8;
-        for (int gy = gy0; gy < gy1; gy++) {
-            uint16_t *row = &s_buf[(y + gy - s_sy) * JCL_RM67162_W];
-            /* k: bit in the glyph; a blank byte skips to the next one */
-            for (int gx = 0, k = gy * f->w; gx < f->w; gx++, k++) {
-                uint8_t b = g[k >> 3];
-                if (!b) {
-                    gx += 7 - (k & 7);
-                    k |= 7;
-                    continue;
-                }
-                if ((b >> (7 - (k & 7))) & 1) {
-                    int px = x + gx;
-                    if (px >= 0 && px < JCL_RM67162_W) row[px] = c;
-                }
-            }
-        }
-    }
-    return drawn;
-}
-
-static int text_w(const jcl_font_t *f, const char *s, int maxw) {
-    int n = (int)strlen(s) * f->w;
-    return n < maxw ? n : maxw / f->w * f->w;
-}
-
-static uint16_t level_color(int lvl) { return lvl == JCL_LVL_BAD ? C_BAD : lvl == JCL_LVL_WARN ? C_WARN : C_OK; }
-
-static void     paint(const jcl_view_t *v) {
-    fill(0, s_sy, JCL_RM67162_W, STRIP, C_BG);
-
-    /* header */
-    fill(0, 0, JCL_RM67162_W, HDR_H, C_HEADER);
-    int cw = v->corner[0] ? text_w(&jcl_font_12x24, v->corner, 220) : 0;
-    text(14, 6, &jcl_font_16x32, v->title, C_TEXT, JCL_RM67162_W - 40 - cw);
-    if (cw) text(JCL_RM67162_W - 14 - cw, 10, &jcl_font_12x24, v->corner, level_color(v->corner_level), cw);
-
-    /* rows */
-    for (int k = 0; k < VISIBLE; k++) {
-        int i = s_first + k;
-        if (i >= v->n_rows) break;
-        const jcl_view_row_t *r   = &v->rows[i];
-        int                   y   = ROW_Y0 + k * ROW_H;
-        bool                  sel = i == v->sel;
-        if (sel) fill(6, y - 2, JCL_RM67162_W - 12, ROW_H - 2, C_SEL);
-        uint16_t lc = r->kind == JCL_ROW_LOCKED ? C_DIM : r->kind == JCL_ROW_INFO ? C_DIM : C_TEXT;
-        if (r->kind == JCL_ROW_BACK) lc = C_ACCENT;
-        int vw = r->value[0] ? text_w(&jcl_font_12x24, r->value, 300) : 0;
-        text(18, y + 3, &jcl_font_12x24, r->label, lc, JCL_RM67162_W - 50 - vw);
-        if (vw) {
-            uint16_t vc = r->kind == JCL_ROW_LOCKED ? C_DIM : r->kind == JCL_ROW_INFO ? level_color(r->level) : C_TEXT;
-            if (r->kind == JCL_ROW_INFO && r->level == JCL_LVL_OK) vc = C_TEXT;
-            text(JCL_RM67162_W - 18 - vw, y + 3, &jcl_font_12x24, r->value, vc, vw);
-        }
-    }
-    /* scroll indicator */
-    if (v->n_rows > VISIBLE) {
-        int track = VISIBLE * ROW_H;
-        int h     = track * VISIBLE / v->n_rows;
-        int y     = ROW_Y0 + (track - h) * s_first / (v->n_rows - VISIBLE);
-        fill(JCL_RM67162_W - 5, y, 3, h, C_DIM);
-    }
-
-    /* footer */
-    text(14, FOOT_Y + 2, &jcl_font_8x16, v->hint, C_DIM, JCL_RM67162_W - 120);
-    for (int i = 0; i < v->n_pages; i++) {
-        fill(JCL_RM67162_W - 20 - (v->n_pages - 1 - i) * 16, FOOT_Y + 6, 8, 8, i == v->page ? C_ACCENT : C_DIM);
-    }
-
-    /* toast */
-    if (v->toast[0]) {
-        fill(40, 78, JCL_RM67162_W - 80, 84, v->toast_alert ? C_BAD : C_TOAST);
-        const char *t = v->toast;
-        char        line[40];
-        int         len = (int)strlen(t), maxc = (JCL_RM67162_W - 110) / jcl_font_12x24.w;
-        if (len <= maxc) {
-            text((JCL_RM67162_W - text_w(&jcl_font_12x24, t, 999)) / 2, 108, &jcl_font_12x24, t, C_TEXT, JCL_RM67162_W);
-        } else {
-            int cut = maxc;
-            while (cut > 0 && t[cut] != ' ') cut--;
-            if (cut == 0) cut = maxc;
-            snprintf(line, sizeof(line), "%.*s", cut, t);
-            text((JCL_RM67162_W - text_w(&jcl_font_12x24, line, 999)) / 2, 92, &jcl_font_12x24, line, C_TEXT,
-                     JCL_RM67162_W);
-            t += cut + (t[cut] == ' ');
-            snprintf(line, sizeof(line), "%.*s", maxc, t);
-            text((JCL_RM67162_W - text_w(&jcl_font_12x24, line, 999)) / 2, 122, &jcl_font_12x24, line, C_TEXT,
-                     JCL_RM67162_W);
-        }
-    }
-}
-
 void jcl_rm67162_render(const jcl_view_t *v) {
     if (!s_ok) return;
-    if (v->sel < 0) {
-        s_first = 0;
-    } else {
-        if (v->sel < s_first) s_first = v->sel;
-        if (v->sel >= s_first + VISIBLE) s_first = v->sel - VISIBLE + 1;
-    }
-    if (s_first > v->n_rows - VISIBLE) s_first = v->n_rows - VISIBLE;
-    if (s_first < 0) s_first = 0;
-
-    for (s_sy = 0; s_sy < JCL_RM67162_H; s_sy += STRIP) {
-        paint(v);
-        int y1 = s_sy + STRIP - 1;
+    jcl_paint_scroll(&s_paint, v);
+    jcl_paint_orbit(&s_paint, (uint32_t)(esp_timer_get_time() / 120000000)); /* burn-in: move every 2 min */
+    for (s_paint.sy = 0; s_paint.sy < JCL_RM67162_H; s_paint.sy += STRIP) {
+        jcl_paint_strip(&s_paint, v);
+        int y0 = s_paint.sy, y1 = y0 + STRIP - 1;
         cmd(0x2A, (const uint8_t[]){0, 0, (JCL_RM67162_W - 1) >> 8, (JCL_RM67162_W - 1) & 0xff}, 4);
-        cmd(0x2B, (const uint8_t[]){s_sy >> 8, s_sy & 0xff, y1 >> 8, y1 & 0xff}, 4);
+        cmd(0x2B, (const uint8_t[]){y0 >> 8, y0 & 0xff, y1 >> 8, y1 & 0xff}, 4);
         esp_lcd_panel_io_tx_color(s_io, (int)((OP_COLOR << 24) | (0x2Cu << 8)), s_buf, sizeof(s_buf));
         xSemaphoreTake(s_done, pdMS_TO_TICKS(200));
     }
@@ -297,8 +149,5 @@ int jcl_rm67162_hit(const jcl_view_t *v, int x, int y) {
         x = JCL_RM67162_W - 1 - x;
         y = JCL_RM67162_H - 1 - y;
     }
-    if (y < HDR_H) return -2;
-    if (y < ROW_Y0 - 2 || y >= ROW_Y0 + VISIBLE * ROW_H) return -1;
-    int i = s_first + (y - ROW_Y0 + 2) / ROW_H;
-    return i < v->n_rows ? i : -1;
+    return jcl_paint_hit(&s_paint, v, x, y);
 }
